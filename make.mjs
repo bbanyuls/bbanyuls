@@ -20,8 +20,8 @@ const { nav, path: jobs, YEARS } = await import(join(SITE, 'src/data/me.js'));
 const W = 846,
   INK = '#16181B',
   THEMES = {
-    light: { ink: '#16181B', soft: '#62666D', rule: '#E4E5E2' },
-    dark: { ink: '#F4F4F0', soft: '#9A9EA6', rule: '#2C2F34' },
+    light: { ink: '#16181B', soft: '#5F646B', rule: '#E4E5E2' },
+    dark: { ink: '#F4F4F0', soft: '#A9AEB5', rule: '#2C2F34' },
   },
   TAU = Math.PI * 2;
 
@@ -70,26 +70,40 @@ function face(family, text) {
 }
 
 /* ---- images and films ---- */
-const webp = (file, width, quality = 80) =>
-  uri('image/webp', run('cwebp', ['-quiet', '-q', String(quality), '-resize', String(width), '0', file, '-o', '-']));
+const webp = (file, width, quality = 80) => uri('image/webp', run('cwebp', ['-quiet', '-q', String(quality), '-resize', String(width), '0', file, '-o', '-']));
 
-/* the frames of a film where something changes: [second, image] */
-function film(file, width, fps = 8) {
-  const w = 240,
-    h = 150,
-    small = run('ffmpeg', ['-v', 'error', '-i', file, '-vf', `fps=${fps},scale=${w}:${h}`, '-pix_fmt', 'gray', '-f', 'rawvideo', '-']);
-  run('ffmpeg', ['-v', 'error', '-y', '-i', file, '-vf', `fps=${fps},scale=${width}:-2:flags=lanczos`, '-f', 'image2', join(TMP, 'f%04d.png')]);
-  const count = small.length / (w * h),
-    keep = [];
-  let before = null;
-  for (let i = 0; i < count; i++) {
-    const now = small.subarray(i * w * h, (i + 1) * w * h);
-    const moved = before ? now.reduce((sum, v, j) => sum + (Math.abs(v - before[j]) > 10), 0) : Infinity;
-    if (moved < 6 && i < count - 1) continue;
-    before = now;
-    keep.push([i / fps, webp(join(TMP, `f${String(i + 1).padStart(4, '0')}.png`), width, 62)]);
+/* a film as pictures: the first one whole, and then only the part that changed */
+function film(file, width, height, fps) {
+  const scale = `fps=${fps},scale=${width}:${height}:flags=lanczos`,
+    grey = run('ffmpeg', ['-v', 'error', '-i', file, '-vf', scale, '-pix_fmt', 'gray', '-f', 'rawvideo', '-']),
+    size = width * height,
+    count = grey.length / size,
+    shown = Buffer.from(grey.subarray(0, size)),
+    patches = [];
+  run('ffmpeg', ['-v', 'error', '-y', '-i', file, '-vf', scale, join(TMP, 'f%04d.png')]);
+  const cut = (i, x, y, w, h, quality) =>
+    uri('image/webp', run('cwebp', ['-quiet', '-q', String(quality), '-crop', ...[x, y, w, h].map(String), join(TMP, `f${String(i + 1).padStart(4, '0')}.png`), '-o', '-']));
+  for (let i = 1; i < count; i++) {
+    const now = grey.subarray(i * size, (i + 1) * size);
+    let [l, t, r, b] = [width, height, -1, -1];
+    for (let p = 0; p < size; p++)
+      if (Math.abs(now[p] - shown[p]) > 7) {
+        const x = p % width,
+          y = (p / width) | 0;
+        if (x < l) l = x;
+        if (x > r) r = x;
+        if (y < t) t = y;
+        if (y > b) b = y;
+      }
+    if (r < 0) continue;
+    l = Math.max(0, l - 3) & ~1;
+    t = Math.max(0, t - 3) & ~1;
+    const w = Math.min(width, r + 4) - l,
+      h = Math.min(height, b + 4) - t;
+    for (let y = t; y < t + h; y++) now.copy(shown, y * width + l, y * width + l, y * width + l + w);
+    patches.push({ at: i / fps, x: l, y: t, w, h, image: cut(i, l, t, w, h, 66) });
   }
-  return { frames: keep, length: count / fps };
+  return { first: cut(0, 0, 0, width, height, 80), patches, length: count / fps };
 }
 
 /* ---- the parts of every picture ---- */
@@ -99,25 +113,50 @@ const svg = (name, w, h, label, style, body) => {
   console.log(`${name}.svg`, `${Math.round(text.length / 1024)} KB`);
 };
 
-/* soft colours that drift behind a screen */
-function glow(colours, w, h, id) {
-  const spots = [
-    [0.1, 0.15, 0.62, 1],
-    [0.95, 0.9, 0.7, 2],
-    [0.75, 0.05, 0.55, 3],
-    [0.2, 1, 0.55, 1],
-  ];
-  const all = spots.map(([x, y, r, c], i) => ({ x: x * w, y: y * h, r: r * Math.max(w, h * 1.3), c: colours[c], i }));
+/* the soft colours of the site (src/page/glow.js), painted small and stretched as there.
+   its three speeds are 1, 2 and 3 turns here, so it ends where it began. each painting fades over the one before */
+function glow(colours, w, h) {
+  const PW = 96,
+    PH = 64,
+    COUNT = 36,
+    T = 52,
+    rgb = colours.map((hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16))),
+    seed = [...colours.join()].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 40;
+  const paint = (a) => {
+    const bytes = Buffer.alloc(PW * PH * 3);
+    for (let j = 0, p = 0; j < PH; j++)
+      for (let i = 0; i < PW; i++, p += 3) {
+        let x = (i / PW) * 1.65,
+          y = (j / PH) * 1.1;
+        for (let m = 1; m < 4; m++) {
+          const bent = x + (0.62 / m) * Math.sin(m * 1.7 * y + 3 * a + seed + m);
+          y += (0.55 / m) * Math.cos(m * 1.5 * x - 2 * a + seed * 1.7);
+          x = bent;
+        }
+        const v = 0.5 + 0.27 * Math.sin(x * 1.5 + y * 0.8 + seed) + 0.23 * Math.sin(y * 2.1 - x * 0.6 + a),
+          at = (v - Math.floor(v)) * rgb.length,
+          k = 0.5 - 0.5 * Math.cos((at % 1) * Math.PI),
+          one = rgb[Math.floor(at) % rgb.length],
+          two = rgb[(Math.floor(at) + 1) % rgb.length];
+        for (let c = 0; c < 3; c++) bytes[p + c] = Math.round(lerp(one[c], two[c], k));
+      }
+    const file = join(TMP, 'glow.ppm');
+    writeFileSync(file, Buffer.concat([Buffer.from(`P6\n${PW} ${PH}\n255\n`), bytes]));
+    return uri('image/webp', run('cwebp', ['-quiet', '-q', '92', file, '-o', '-']));
+  };
+  const box = `width="${w}" height="${h}" preserveAspectRatio="none"`,
+    step = 100 / COUNT;
   return {
-    defs: all
-      .map(({ c, i }) => `<radialGradient id="${id}${i}"><stop stop-color="${c}"/><stop offset=".35" stop-color="${c}" stop-opacity=".72"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></radialGradient>`)
-      .join(''),
-    style: all
-      .map(({ i }) => `.${id}${i}{animation:${id}${i} ${17 + i * 4}s ease-in-out infinite alternate}@keyframes ${id}${i}{to{transform:translate(${n((i % 2 ? -0.3 : 0.32) * w)}px,${n((i < 2 ? (i ? -0.35 : 0.3) : i % 2 ? -0.3 : 0.4) * h)}px)}}`)
-      .join(''),
-    body:
-      `<rect width="${w}" height="${h}" fill="${colours[0]}"/>` +
-      all.map(({ x, y, r, i }) => `<circle class="${id}${i}" cx="${n(x)}" cy="${n(y)}" r="${n(r)}" fill="url(#${id}${i})"/>`).join(''),
+    style: `.g{opacity:0;animation:g ${T}s linear infinite}@keyframes g{0%{opacity:0}${n3(step)}%,${n3(step * 2)}%{opacity:1}${n3(step * 2 + 0.01)}%,100%{opacity:0}}`,
+    /* the last one is the first again, so nothing jumps when it starts over */
+    body: range(COUNT + 1, (i) =>
+      i == 0
+        ? `<image id="g" href="${paint(0)}" ${box}/>`
+        : i == COUNT
+          ? `<use href="#g" class="last"/>`
+          : `<image class="g" style="animation-delay:${n3(((i - 1) / COUNT - 1) * T)}s" href="${paint((i / COUNT) * TAU)}" ${box}/>`,
+    ).join(''),
+    end: `.last{opacity:0;animation:last ${T}s linear infinite}@keyframes last{0%,${n3(100 - step)}%{opacity:0}100%{opacity:1}}`,
   };
 }
 const STILL = '@media (prefers-reduced-motion:reduce){*{animation:none!important}.move{display:none}}@media (prefers-reduced-motion:no-preference){.still{display:none}}';
@@ -296,68 +335,98 @@ function opening() {
     );
 }
 
-/* ---- Roomio: its screens are dealt like cards ---- */
+/* ---- Roomio: the screens of the app, and then the web, as the switch of the site does ---- */
 function roomio() {
   const H = 400,
     w = 134,
     h = (w * 1900) / 874,
-    T = 13,
+    T = 16,
+    pc = (t) => `${n3((t / T) * 100)}%`,
     /* turn and height, as in Roomio.astro */
     lie = [[-2, 0.01], [1.4, -0.015], [-0.8, 0.01], [1.6, -0.01], [-1.4, 0.015]],
-    back = glow(['#DED4F5', '#F6CFE0', '#FFEBCB', '#BDB8F7'], W, H, 'g'),
-    says = ['Choose a flat by the', 'people who live there.'],
-    ease = 'animation-timing-function:cubic-bezier(.22,1,.3,1)';
-  const card = ([r, y], i) => {
-    const x = (i - 2) * w * 1.13,
-      place = `translate(${n(x)}px,${n(y * h)}px) rotate(${r}deg)`,
-      pile = `translate(0px,${n(h * 0.05)}px) rotate(${i * 3 - 6}deg) scale(.94)`,
-      from = 2 + i * 0.5;
+    WEB = 7,
+    APP = 14,
+    MOVE = 0.72,
+    ease = 'animation-timing-function:cubic-bezier(.32,.72,0,1)',
+    back = glow(['#DED4F5', '#F6CFE0', '#FFEBCB', '#BDB8F7'], W, H),
+    says = ['Choose a flat by the', 'people who live there.'];
+  /* there and back: a until the web comes, b until the app comes */
+  const swap = (name, a, b, go = 0, come = 0) =>
+    `.${name}{transform:${a};animation:${name} ${T}s infinite}@keyframes ${name}{0%,${pc(WEB + go)}{transform:${a};${ease}}${pc(WEB + go + MOVE)},${pc(APP + come)}{transform:${b};${ease}}${pc(APP + come + MOVE)},100%{transform:${a}}}`;
+  const cards = lie.map(([r, y], i) => {
+    const x = (i - 2) * w * 1.12;
     return {
-      style: `.c${i}{transform:${place};animation:c${i} ${T}s infinite}@keyframes c${i}{0%,${from}%{transform:${pile};${ease}}${from + 8}%,${90 + i * 0.4}%{transform:${place};animation-timing-function:cubic-bezier(.77,0,.175,1)}97%,100%{transform:${pile}}}`,
-      body: `<g class="c${i}"><rect x="${-w / 2}" y="${n(-h / 2)}" width="${w}" height="${n(h)}" rx="9" fill="#fff" filter="url(#s)"/><image href="${webp(join(SITE, `src/images/app/en/${i + 1}.png`), 360)}" x="${-w / 2}" y="${n(-h / 2)}" width="${w}" height="${n(h)}" clip-path="url(#k)"/></g>`,
+      style:
+        swap(`c${i}`, `translate(${n(x)}px,${n(y * h)}px) rotate(${r}deg)`, `translate(${n(x)}px,${n(h * 1.6)}px) rotate(${r * 4}deg)`, i * 0.035, 0.14 + i * 0.045) +
+        `.d${i}{animation:d${i} 900ms ${400 + i * 60}ms cubic-bezier(.22,1,.3,1) backwards}@keyframes d${i}{from{transform:translate(${n(-x)}px,${n(h * 0.06)}px) rotate(${i * 3 - 6}deg) scale(.94)}}`,
+      body: `<g class="c${i}"><g class="d${i}"><rect x="${-w / 2}" y="${n(-h / 2)}" width="${w}" height="${n(h)}" rx="9" fill="#fff" filter="url(#s)"/><image href="${webp(join(SITE, `src/images/app/en/${i + 1}.png`), 402, 84)}" x="${-w / 2}" y="${n(-h / 2)}" width="${w}" height="${n(h)}" clip-path="url(#k)"/></g></g>`,
     };
-  };
-  const cards = lie.map(card);
+  });
+  const ww = 456,
+    bar = 15,
+    wh = bar + (ww * 1318) / 2310,
+    wx = (W - ww) / 2,
+    wy = H - 26 - wh,
+    site = `<g class="web"><rect x="${wx}" y="${n(wy)}" width="${ww}" height="${n(wh)}" rx="8" fill="#fff" filter="url(#s)"/>${range(3, (i) => `<circle cx="${wx + 11 + i * 9}" cy="${n(wy + bar / 2)}" r="2.7" fill="#E2E3E6"/>`).join('')}<image href="${webp(join(SITE, 'src/images/app/en/site.jpg'), 1100, 80)}" x="${wx}" y="${n(wy + bar)}" width="${ww}" height="${n(wh - bar)}" clip-path="url(#w)"/></g>`;
+  const half = 68,
+    sx = W / 2 - half;
   svg(
     'roomio',
     W,
-    H + 8,
-    'Roomio: choose a flat by the people who live there. Five screens of the app.',
-    `${face('Plus Jakarta Sans', `${says.join('')}See Roomio`)}text{font:700 19px 'Plus Jakarta Sans',sans-serif;letter-spacing:-.035em;fill:${INK}}${back.style}${cards.map((c) => c.style).join('')}${STILL}`,
-    `<defs><clipPath id="b"><rect width="${W}" height="${H}" rx="16"/></clipPath><clipPath id="k"><rect x="${-w / 2}" y="${n(-h / 2)}" width="${w}" height="${n(h)}" rx="9"/></clipPath><clipPath id="i"><rect x="24" y="22" width="44" height="44" rx="10.5"/></clipPath>${back.defs}${shadow('s', 9, 9, 0.2)}</defs>` +
-      `<g clip-path="url(#b)">${back.body}<g transform="translate(${W / 2} 238)">${cards.map((c) => c.body).join('')}</g></g>` +
+    H + 28,
+    'Roomio: choose a flat by the people who live there. The screens of the app, and then the web.',
+    `${face('Plus Jakarta Sans', `${says.join('')}See RoomioAppWeb`)}text{font:700 19px 'Plus Jakarta Sans',sans-serif;letter-spacing:-.035em;fill:${INK}}.small{font-size:15.5px;letter-spacing:-.015em}${back.style}${back.end}${cards.map((c) => c.style).join('')}` +
+      `${swap('web', `translate(0px,${n(wh * 1.3)}px) rotate(2deg)`, 'translate(0px,0px) rotate(0deg)', 0.12)}.web{transform-origin:${W / 2}px ${H}px}${swap('thumb', 'translate(0px,0px)', `translate(${half}px,0px)`)}${STILL}`,
+    `<defs><clipPath id="b"><rect width="${W}" height="${H}" rx="16"/></clipPath><clipPath id="k"><rect x="${-w / 2}" y="${n(-h / 2)}" width="${w}" height="${n(h)}" rx="9"/></clipPath><clipPath id="w"><path d="M${wx} ${n(wy + bar)}h${ww}v${n(wh - bar - 8)}a8 8 0 0 1-8 8h${16 - ww}a8 8 0 0 1-8-8z"/></clipPath><clipPath id="i"><rect x="24" y="22" width="44" height="44" rx="10.5"/></clipPath>${shadow('s', 9, 9, 0.2)}</defs>` +
+      `<g clip-path="url(#b)">${back.body}<g transform="translate(${W / 2} 238)">${cards.map((c) => c.body).join('')}</g>${site}</g>` +
       `<image href="${webp(join(SITE, 'src/images/icon.png'), 128, 90)}" x="24" y="22" width="44" height="44" clip-path="url(#i)"/><text x="80" y="41">${says[0]}</text><text x="80" y="63">${says[1]}</text>` +
-      `<rect x="${W - 24 - 118}" y="23" width="118" height="42" rx="12" fill="${INK}"/><text x="${W - 24 - 59}" y="49.5" text-anchor="middle" style="font-size:16px;fill:#fff">See Roomio</text>`,
+      `<rect x="${sx - 4}" y="23" width="${half * 2 + 8}" height="42" rx="13" fill="#fff" fill-opacity=".55"/><rect class="thumb" x="${sx}" y="27" width="${half}" height="34" rx="9.5" fill="#fff"/><text class="small" x="${sx + half / 2}" y="49.5" text-anchor="middle">App</text><text class="small" x="${sx + half * 1.5}" y="49.5" text-anchor="middle">Web</text>` +
+      `<rect x="${W - 24 - 118}" y="23" width="118" height="42" rx="12" fill="${INK}"/><text class="small" x="${W - 24 - 59}" y="49.5" text-anchor="middle" style="fill:#fff">See Roomio</text>`,
   );
 }
 
-/* ---- a project: its name, and a film of it working ---- */
-function project({ name, line, tools, glow: colours, clip }, i) {
-  const CARD = 419,
-    PAD = 22,
-    TOP = 84,
+/* ---- a project, as its card on the site: a film of it working, and its name under it ---- */
+function project({ name, line, tools, year, glow: colours, clip, loops }, i) {
+  const CARD = 413,
+    PAD = 27,
     w = CARD - PAD * 2,
     h = (w * 600) / 960,
-    H = Math.round(TOP + h + PAD),
-    REST = 2.5,
+    H = Math.round(h + PAD * 2),
+    /* it rests at the end, fades and starts again (src/page/made.js) */
+    REST = loops ? 0 : 1.8,
+    FADE = loops ? 0 : 0.42,
+    FILM = 720,
     /* the two of a row touch the edges of the README, with the gap in the middle */
-    x = i % 2 ? 4 : 0,
-    back = glow(colours, CARD, H, 'g'),
-    { frames, length } = film(join(SITE, `public/made/${clip}-en.mp4`), 750),
-    all = length + REST;
-  svg(
-    clip,
-    423,
-    H + 8,
-    `${name}: ${line}`,
-    `${face('Geist', name + line + tools)}text{font:430 14px Geist,sans-serif;letter-spacing:-.015em;fill:${INK}}.name{font-size:23px;font-weight:550;letter-spacing:-.035em}.tools{font-size:12.5px;fill-opacity:.72}${back.style}` +
-      /* each frame covers the ones before it, and they all go away together when the film starts again */
-      frames.slice(1).map(([at], j) => `.f${j}{animation:f${j} ${n3(all)}s step-end infinite}@keyframes f${j}{0%{opacity:0}${n3((at / all) * 100)}%,100%{opacity:1}}`).join('') +
-      STILL,
-    `<defs><clipPath id="b"><rect width="${CARD}" height="${H}" rx="16"/></clipPath><clipPath id="k"><rect width="${w}" height="${n(h)}" rx="8"/></clipPath>${back.defs}${shadow('s', 8, 9, 0.22)}</defs>` +
-      `<g transform="translate(${x})"><g clip-path="url(#b)">${back.body}</g><text class="name" x="${PAD}" y="39">${esc(name)}</text><text class="tools" x="${CARD - PAD}" y="38" text-anchor="end">${esc(tools)}</text><text x="${PAD}" y="62">${esc(line)}</text>` +
-      `<g transform="translate(${PAD} ${TOP})"><rect width="${w}" height="${n(h)}" rx="8" fill="#fff" filter="url(#s)"/><g clip-path="url(#k)">${frames.map(([, image], j) => `<image${j ? ` class="f${j - 1}"` : ''} href="${image}" width="${w}" height="${n(h)}"/>`).join('')}</g></g></g>`,
-  );
+    x = i % 2 ? 10 : 0,
+    back = glow(colours, CARD, H),
+    { first, patches, length } = film(join(SITE, `public/made/${clip}-en.mp4`), FILM, 450, 12),
+    all = length + REST + FADE,
+    pc = (t) => `${n3((t / all) * 100)}%`,
+    whole = ({ w, h }) => w >= FILM - 8 && h >= 442,
+    meta = `${tools}, ${year}`,
+    font = face('Geist', name + line + meta);
+  /* a part stays until one that covers everything has come */
+  const parts = patches.map((patch, j) => ({ ...patch, until: patches.slice(j + 1).find(whole)?.at }));
+  const films =
+    `<image id="f" href="${first}" width="${FILM}" height="450"/>` +
+    parts.map(({ x, y, w, h, image }, j) => `<image class="f${j}" href="${image}" x="${x}" y="${y}" width="${w}" height="${h}"/>`).join('') +
+    (FADE ? '<use href="#f" class="again"/>' : '');
+  const frames = parts
+    .map(({ at, until }, j) => `.f${j}{animation:f${j} ${n3(all)}s step-end infinite}@keyframes f${j}{0%{opacity:0}${pc(at)}{opacity:1}${until ? `${pc(until + 0.03)}{opacity:0}` : ''}100%{opacity:${until ? 0 : 1}}}`)
+    .join('');
+  for (const [theme, { ink, soft }] of Object.entries(THEMES))
+    svg(
+      `${clip}-${theme}`,
+      423,
+      H + 104,
+      `${name}: ${line} ${meta}.`,
+      `${font}text{font:430 15px Geist,sans-serif;letter-spacing:-.015em;fill:${ink}}.name{font-size:21px;font-weight:550;letter-spacing:-.035em}.soft{font-size:14px;fill:${soft}}${back.style}${back.end}${frames}` +
+        (FADE ? `.again{opacity:0;animation:again ${n3(all)}s linear infinite}@keyframes again{0%,${pc(all - FADE)}{opacity:0}100%{opacity:1}}` : '') +
+        STILL,
+      `<defs><clipPath id="b"><rect width="${CARD}" height="${H}" rx="16"/></clipPath><clipPath id="k"><rect width="${FILM}" height="450" rx="14"/></clipPath>${shadow('s', 8, 9, 0.24)}</defs>` +
+        `<g transform="translate(${x})"><g clip-path="url(#b)">${back.body}</g><g transform="translate(${PAD} ${PAD}) scale(${n3(w / FILM)})"><rect width="${FILM}" height="450" rx="14" fill="#fff" filter="url(#s)"/><g clip-path="url(#k)">${films}</g></g>` +
+        `<text class="name" y="${H + 30}">${esc(name)}</text><text y="${H + 52}">${esc(line)}</text><text class="soft" y="${H + 74}">${esc(meta)}</text></g>`,
+    );
 }
 
 /* ---- where I have been ---- */
